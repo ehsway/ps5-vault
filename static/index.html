@@ -1391,16 +1391,27 @@ function renderLibrary() {
     el.innerHTML = `<div class="game-group-list">${groups.map(g => {
       const isMulti = g.file_count > 1;
       const isOpen = expandedGroups.has(g.group_id);
-      const itemIdsJson = esc(JSON.stringify(g.items.map(x => x.id)));
+      const allIds = g.items.map(x => x.id);
+      const recIds = (g.recommended_item_ids && g.recommended_item_ids.length) ? g.recommended_item_ids : allIds;
+      const itemIdsJson = esc(JSON.stringify(allIds));
+      const recIdsJson = esc(JSON.stringify(recIds));
+      const dupDlcCnt = g.duplicate_dlc_count || 0;
+      const uniqDlcCnt = g.unique_dlc_count != null ? g.unique_dlc_count : (g.dlc_count || 0);
       const compBadges = [];
       if (g.base_count) compBadges.push(`<span class="pill blue">${g.base_count > 1 ? g.base_count + ' 本体' : '本体'}</span>`);
       if (g.patch_count) compBadges.push(`<span class="pill purple">${g.patch_count} 补丁</span>`);
-      if (g.dlc_count) compBadges.push(`<span class="pill amber">${g.dlc_count > 1 ? g.dlc_count + ' DLC合集' : '1 DLC'}</span>`);
+      if (g.dlc_count) {
+        if (dupDlcCnt > 0) {
+          compBadges.push(`<span class="pill amber">${uniqDlcCnt} DLC（含 ${g.dlc_count} 版本）</span>`);
+        } else {
+          compBadges.push(`<span class="pill amber">${g.dlc_count > 1 ? g.dlc_count + ' DLC合集' : '1 DLC'}</span>`);
+        }
+      }
       const roleLabel = r => r === 'patch' ? '<span class="pill purple">补丁</span>' : (r === 'dlc' ? '<span class="pill amber">DLC</span>' : '<span class="pill blue">本体</span>');
       const allDlcOnly = !g.base_count && !g.patch_count && g.dlc_count > 1;
       const primaryBtnText = allDlcOnly
-        ? `⚡ 一键安装全部 DLC (${g.dlc_count}项)`
-        : (isMulti ? `⚡ 一键全套安装 (${g.file_count}项)` : '⚡ 安装到 PS5');
+        ? (dupDlcCnt > 0 && uniqDlcCnt === 1 ? '⚡ 安装推荐 DLC 版本' : `⚡ 一键安装全部 DLC (${recIds.length}项)`)
+        : (isMulti ? `⚡ 一键全套安装 (${recIds.length}项${dupDlcCnt > 0 ? '·自动去重' : ''})` : '⚡ 安装到 PS5');
 
       // 展开明细中：非 DLC 单行展示；当存在 ≥2 个 DLC 时，按 dlc_bundles 合并为 1 个安装项目
       const dlcBundles = g.dlc_bundles || [];
@@ -1416,20 +1427,23 @@ function renderLibrary() {
           </div>`),
         ...dlcBundles.map(b => {
           const bIdsJson = esc(JSON.stringify(b.item_ids));
+          const bRecIdsJson = esc(JSON.stringify((b.recommended_item_ids && b.recommended_item_ids.length) ? b.recommended_item_ids : b.item_ids));
           const bOpen = expandedDlcBundles.has(b.bundle_id);
+          const bundleBtnText = b.has_duplicate_cid && (b.unique_count === 1) ? '⚡ 安装推荐版' : '⚡ 安装全部';
           return `
             <div class="file-row" style="background:var(--paper-tint);border:1px solid var(--line);margin-top:4px">
-              <span class="pill amber">DLC 合集</span>
+              <span class="pill amber">${b.has_duplicate_cid ? '同ID多版本' : 'DLC 合集'}</span>
               <span class="file-row-name" style="font-weight:700;color:var(--ink)" title="${esc(b.label)}">${esc(b.label)}</span>
               <span style="color:var(--ink-faint);white-space:nowrap">${fmtBytes(b.size_bytes)}</span>
-              <button class="btn xs cobalt" onclick='installVaultGroup(${bIdsJson}, "${esc(b.label)}")'>⚡ 安装全部</button>
+              <button class="btn xs cobalt" onclick='installVaultGroup(${bRecIdsJson}, "${esc(b.label)}")'>${bundleBtnText}</button>
               <button class="btn xs" onclick="toggleDlcBundle('${esc(b.bundle_id)}')">${bOpen ? '收起' : `${b.count}项`}</button>
               <button class="btn xs danger" onclick='deleteVaultGroup(${bIdsJson}, "${esc(b.label)}")'>删</button>
             </div>
             <div class="dlc-sublist ${bOpen ? 'open' : ''}">
               ${(b.items || []).map(df => `
                 <div class="file-row">
-                  <span class="file-row-name" title="${esc(df.rel_path)}">${esc(df.rel_path.split('/').pop())}</span>
+                  ${df.duplicate_cid_role === 'primary' ? '<span class="pill green">推荐</span>' : (df.duplicate_cid_role === 'alt' ? '<span class="pill">备选同ID</span>' : '')}
+                  <span class="file-row-name" title="${esc(df.rel_path)}${df.content_id ? ' · ContentID: ' + esc(df.content_id) : ''}">${esc(df.rel_path.split('/').pop())}</span>
                   <span style="color:var(--ink-faint);white-space:nowrap">${fmtBytes(df.size_bytes)}</span>
                   <button class="btn xs" onclick="installSingleVaultItem('${esc(df.id)}')">单装</button>
                   <button class="btn xs danger" onclick="deleteSingleVaultItem('${esc(df.id)}','${esc(df.title_name)}')">删</button>
@@ -1456,7 +1470,7 @@ function renderLibrary() {
                 </div>
               </div>
               <div class="game-actions">
-                <button class="btn cobalt sm" onclick='installVaultGroup(${itemIdsJson}, "${esc(g.title_name)}")'>
+                <button class="btn cobalt sm" onclick='installVaultGroup(${recIdsJson}, "${esc(g.title_name)}")'>
                   ${primaryBtnText}
                 </button>
                 ${isMulti ? `<button class="btn sm" onclick="toggleGroupDrawer('${esc(g.group_id)}')">${isOpen ? '收起明细' : `明细 (${g.file_count})`}</button>` : ''}
@@ -1467,7 +1481,7 @@ function renderLibrary() {
           </div>
           ${isMulti ? `
             <div class="game-files-drawer ${isOpen ? 'open' : ''}">
-              <div style="font-size:11.5px;color:var(--ink-faint);margin-bottom:6px">全套安装将严格按以下顺序推送：本体 → 升级补丁 → DLC 合集（多个 DLC 自动合并为 1 项推装）</div>
+              <div style="font-size:11.5px;color:var(--ink-faint);margin-bottom:6px">${dupDlcCnt > 0 ? '全套安装按「本体 → 补丁 → DLC」顺序推送，并已自动跳过同 Content ID 重复版本（展开明细可随时切换单装备选版）' : '全套安装将严格按以下顺序推送：本体 → 升级补丁 → DLC 合集（多个 DLC 自动合并为 1 项推装）'}</div>
               ${drawerRowsHtml}
             </div>` : ''}
         </div>`;

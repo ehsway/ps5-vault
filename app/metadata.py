@@ -14,6 +14,10 @@ TITLE_ID_RE = re.compile(
     r"(?<![A-Za-z0-9])((?:PPSA|CUSA|NPWR|PCAS|PCJS|ELAS)\d{5})(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
+CONTENT_ID_RE = re.compile(
+    r"(?<![A-Za-z0-9])([A-Z]{2}\d{4}-(?:PPSA|CUSA|NPWR|PCAS|PCJS|ELAS)\d{5}_\d{2}-[A-Za-z0-9]{8,24})(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
 
 
 def make_item_id(rel_path: str) -> str:
@@ -105,6 +109,37 @@ def parse_param_sfo(sfo_path: Path) -> dict[str, str]:
     }
 
 
+def _extract_embedded_param_json(buf: bytes) -> dict[str, Any]:
+    """从 PS5 PKG 缓冲中提取内嵌明文 param.json（常见于 0x80000~0x100000 区间）。"""
+    for needle in (b'"titleId"', b'"contentId"'):
+        idx = buf.find(needle)
+        if idx == -1:
+            continue
+        start = buf.rfind(b"{", max(0, idx - 2048), idx)
+        if start == -1:
+            continue
+        depth = 0
+        end = -1
+        limit = min(len(buf), start + 4096)
+        for i in range(start, limit):
+            b = buf[i]
+            if b == 0x7B:  # '{'
+                depth += 1
+            elif b == 0x7D:  # '}'
+                depth -= 1
+                if depth == 0:
+                    end = i + 1
+                    break
+        if end > start:
+            try:
+                obj = json.loads(buf[start:end].decode("utf-8", errors="ignore"))
+                if isinstance(obj, dict) and (obj.get("titleId") or obj.get("contentId")):
+                    return obj
+            except Exception:
+                pass
+    return {}
+
+
 def parse_pkg_header(pkg_path: Path) -> dict[str, str]:
     meta: dict[str, str] = {
         "platform": "PS4",
@@ -115,28 +150,74 @@ def parse_pkg_header(pkg_path: Path) -> dict[str, str]:
         "required_fw": "",
     }
     try:
+        file_size = pkg_path.stat().st_size
         with pkg_path.open("rb") as f:
             hdr = f.read(0x400)
-        if len(hdr) >= 4 and hdr[:4] in (b"\x7fFIH", b"\x7fLIH"):
-            # PS5 原生/FPKG（\x7fFIH 本体，\x7fLIH 增量补丁）文件头魔数
-            meta["platform"] = "PS5"
-            ascii_head = hdr.decode("latin1", errors="ignore")
-            m = TITLE_ID_RE.search(ascii_head)
-            if m:
-                meta["title_id"] = m.group(1).upper()
-        elif len(hdr) >= 0x64 and hdr[:4] == b"\x7fCNT":
-            cid = hdr[0x40:0x64].split(b"\x00", 1)[0].decode("ascii", errors="ignore").strip()
-            meta["content_id"] = cid
-            m = TITLE_ID_RE.search(cid)
-            if m:
-                meta["title_id"] = m.group(1).upper()
-            elif "-" in cid:
-                parts = cid.split("-")
-                if len(parts) >= 2:
-                    meta["title_id"] = parts[1].split("_")[0].upper()
+            if len(hdr) >= 4 and hdr[:4] in (b"\x7fFIH", b"\x7fLIH"):
+                # PS5 原生/FPKG（\x7fFIH 本体/DLC，\x7fLIH 增量补丁）
+                # 内嵌 \x7fCNT 与 param.json 通常位于 0x80000 ~ 0x100000，扫描前 2MB（必要时补扫尾 1MB）
+                meta["platform"] = "PS5"
+                f.seek(0)
+                head_buf = f.read(min(file_size, 2 * 1024 * 1024))
+                buffers = [head_buf]
+                if file_size > 2 * 1024 * 1024:
+                    tail_len = min(file_size - 2 * 1024 * 1024, 1 * 1024 * 1024)
+                    f.seek(file_size - tail_len)
+                    buffers.append(f.read(tail_len))
+
+                for buf in buffers:
+                    pjson = _extract_embedded_param_json(buf)
+                    if pjson:
+                        if pjson.get("titleId") and not meta["title_id"]:
+                            meta["title_id"] = str(pjson["titleId"]).strip().upper()
+                        if pjson.get("contentId") and not meta["content_id"]:
+                            meta["content_id"] = str(pjson["contentId"]).strip().upper()
+                        if pjson.get("contentVersion") and not meta["version"]:
+                            meta["version"] = str(pjson["contentVersion"]).strip()
+                        if pjson.get("requiredSystemSoftwareVersion") and not meta["required_fw"]:
+                            meta["required_fw"] = str(pjson["requiredSystemSoftwareVersion"]).strip()
+
+                    cnt_off = buf.find(b"\x7fCNT")
+                    if cnt_off != -1 and cnt_off + 0x64 <= len(buf) and not meta["content_id"]:
+                        cid = buf[cnt_off + 0x40 : cnt_off + 0x64].split(b"\x00", 1)[0].decode("ascii", errors="ignore").strip()
+                        if cid and CONTENT_ID_RE.search(cid):
+                            meta["content_id"] = cid.upper()
+
+                    if meta["content_id"] and not meta["title_id"]:
+                        m_tid = TITLE_ID_RE.search(meta["content_id"])
+                        if m_tid:
+                            meta["title_id"] = m_tid.group(1).upper()
+
+                    if meta["title_id"] and meta["content_id"]:
+                        break
+
+                if not meta["content_id"] or not meta["title_id"]:
+                    ascii_head = head_buf.decode("latin1", errors="ignore")
+                    if not meta["content_id"]:
+                        m_cid = CONTENT_ID_RE.search(ascii_head)
+                        if m_cid:
+                            meta["content_id"] = m_cid.group(1).upper()
+                    if not meta["title_id"]:
+                        m_tid = TITLE_ID_RE.search(meta["content_id"] or ascii_head)
+                        if m_tid:
+                            meta["title_id"] = m_tid.group(1).upper()
+            elif len(hdr) >= 0x64 and hdr[:4] == b"\x7fCNT":
+                cid = hdr[0x40:0x64].split(b"\x00", 1)[0].decode("ascii", errors="ignore").strip()
+                meta["content_id"] = cid.upper()
+                m = TITLE_ID_RE.search(cid)
+                if m:
+                    meta["title_id"] = m.group(1).upper()
+                elif "-" in cid:
+                    parts = cid.split("-")
+                    if len(parts) >= 2:
+                        meta["title_id"] = parts[1].split("_")[0].upper()
     except OSError:
         pass
 
+    if not meta["content_id"]:
+        m_cid = CONTENT_ID_RE.search(pkg_path.name)
+        if m_cid:
+            meta["content_id"] = m_cid.group(1).upper()
     if not meta["title_id"]:
         m = TITLE_ID_RE.search(pkg_path.name)
         if not m and pkg_path.parent.name.lower() != "pkg":

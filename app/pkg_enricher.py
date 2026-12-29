@@ -11,7 +11,7 @@ import httpx
 
 from .config import Settings
 from .db import VaultDB
-from .search_engine import score_game_match
+from .search_engine import norm_compact, score_game_match
 
 logger = logging.getLogger("ps5_vault.pkg_enricher")
 
@@ -36,12 +36,17 @@ def clean_pkg_stem(stem: str) -> str:
     s = stem.strip()
     if CONTENT_ID_STEM_RE.match(s):
         return ""
+    # 剥离已有的角色标签（如 _[DLC]、_[DLC-XXX]、_[补丁-v1.0]），防止重复拼接
+    s = re.sub(r"[\s_-]*\[(?:DLC|补丁|本体)(?:-[^\]]+)?\]", "", s, flags=re.IGNORECASE).strip(" -_—")
+    # 兼容场景/发布组点分隔命名，如 Ghost.of.Yotei.Complete.Edition.DLC.Unlocker.PS5-DUPLEX
+    if "." in s and " " not in s and not re.search(r"[\u4e00-\u9fff]", s):
+        s = re.sub(r"\.(?:Complete|Deluxe|Ultimate|Definitive|Edition|DLC|Unlocker|Patch|Update|PS5|PS4|FPKG|DUPLEX|PROSPERO|Backport).*$", "", s, flags=re.IGNORECASE)
+        s = s.replace(".", " ").strip()
     prev = None
     while s != prev:
         prev = s
         s = NOISE_PREFIX_RE.sub("", s).strip(" -_—")
         s = NOISE_SUFFIX_RE.sub("", s).strip(" -_—")
-    # 去掉诸如 _2 以外的零散符号
     return safe_filename_part(s)
 
 
@@ -133,6 +138,23 @@ def _match_catalog_game(
             if ut in [t.upper() for t in (g.get("title_ids") or [])]:
                 return g
 
+    # 1) 优先精确匹配（已折叠重音符如 ō -> o），避免主作被同名派生/副标题条目抢走
+    exact_norms = [norm_compact(n) for n in candidate_names if len(norm_compact(n)) >= 3]
+    if exact_norms:
+        exact_hits: list[tuple[int, dict[str, Any]]] = []
+        for g in catalog_games:
+            t_norm = norm_compact(g.get("title") or "")
+            s_norm = norm_compact(g.get("subtitle") or "")
+            sl_norm = norm_compact(g.get("slug") or "")
+            for qn in exact_norms:
+                if qn and (qn == t_norm or qn == s_norm or qn == sl_norm):
+                    prio = (2 if g.get("source") == "curated" else 0) + (1 if g.get("platform") == "PS5" else 0)
+                    exact_hits.append((prio, g))
+                    break
+        if exact_hits:
+            exact_hits.sort(key=lambda x: (-x[0], -int(x[1].get("added_count") or 0)))
+            return exact_hits[0][1]
+
     best_game = None
     best_sc = 0.0
     for name in candidate_names:
@@ -185,7 +207,8 @@ def resolve_pkg_metadata(
             zh_title = llm_res.get("zh_title", "")
             en_title = llm_res.get("en_title", "")
             matched = _match_catalog_game(tid, [zh_title, en_title, official_raw, *candidates], catalog_games)
-            if matched and not zh_title:
+            has_zh = bool(re.search(r"[\u4e00-\u9fff]", zh_title))
+            if matched and (not zh_title or not has_zh):
                 zh_title = matched["title"]
 
     # 若匹配到图鉴且有 title_id，把该 title_id 反向补充进图鉴条目，实现图鉴页自动标「NAS 已有」
@@ -207,20 +230,23 @@ def resolve_pkg_metadata(
     return result
 
 
-def detect_pkg_role_tag(raw_stem: str, size_bytes: int) -> str:
+def detect_pkg_role_tag(raw_stem: str, size_bytes: int, content_id: str = "") -> str:
     """区分同 Title ID 下的本体 / 升级补丁 / DLC，避免重命名后混在一起（幂等）。"""
     s = raw_stem or ""
     m_existing = re.search(r"(\[(?:DLC(?:-[^\]]+)?|补丁(?:-[^\]]+)?|本体(?:-[^\]]+)?)\])", s)
     if m_existing:
-        return m_existing.group(1)
+        # 若已有粗粒度 [DLC] 且此时识别到了具体 content_id，升级为更明确的 [DLC-XXX]
+        existing_tag = m_existing.group(1)
+        if existing_tag != "[DLC]" or not content_id:
+            return existing_tag
     low = s.lower()
     # 1) 小体积 (<50MB) 且含典型 DLC / ContentID 后缀
     if 0 < size_bytes < 50 * 1024 * 1024:
-        m_cid = re.search(r"(?:EP|UP|HP|JP)\d{4}-(?:PPSA|CUSA)\d{5}_\d{2}-([A-Za-z0-9]+)", s, re.IGNORECASE)
+        m_cid = re.search(r"(?:EP|UP|HP|JP)\d{4}-(?:PPSA|CUSA)\d{5}_\d{2}-([A-Za-z0-9]+)", content_id or s, re.IGNORECASE)
         if m_cid:
             tag = m_cid.group(1).lstrip("0") or m_cid.group(1)
             return f"[DLC-{tag[:18]}]"
-        if any(k in low for k in ("dlc", "preorder", "pack", "bonus", "extra", "story", "costume", "addon")):
+        if any(k in low for k in ("dlc", "preorder", "pack", "bonus", "extra", "story", "costume", "addon", "unlocker")):
             return "[DLC]"
     # 2) 升级补丁（含 patch/update 或版本号且体积 <50GB）
     m_ver = re.search(r"(v\d{1,2}\.\d{2,3}(?:\.\d{1,3})?)", s, re.IGNORECASE)
@@ -341,7 +367,7 @@ def enrich_and_rename_vault_items(
             if not abs_fp.is_file():
                 continue
             info = resolve_pkg_metadata(item.get("title_id", ""), abs_fp.stem, db, settings, catalog_games)
-            role_tag = detect_pkg_role_tag(abs_fp.stem, int(item.get("size_bytes") or 0))
+            role_tag = detect_pkg_role_tag(abs_fp.stem, int(item.get("size_bytes") or 0), item.get("content_id", ""))
             base_disp = custom.get("title_name") or info["display_name"]
             disp = f"{base_disp} {role_tag}".strip() if (role_tag and role_tag not in base_disp) else base_disp
             if disp:

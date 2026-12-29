@@ -543,6 +543,31 @@ async def get_overview() -> dict[str, Any]:
         patch_cnt = sum(1 for x in gitems if x["pkg_role"] == "patch")
         dlc_items = [x for x in gitems if x["pkg_role"] == "dlc"]
         dlc_cnt = len(dlc_items)
+
+        # 检测同 Content ID 的多版本重复 DLC（PS5 同一 Content ID 不能并存，只能二选一）
+        cid_buckets: dict[str, list[dict[str, Any]]] = {}
+        for dit in dlc_items:
+            dit["duplicate_cid_role"] = ""
+            dit["duplicate_cid_count"] = 1
+            cid = (dit.get("content_id") or "").upper().strip()
+            if cid:
+                cid_buckets.setdefault(cid, []).append(dit)
+        duplicate_dlc_cnt = 0
+        for cid, blist in cid_buckets.items():
+            if len(blist) >= 2:
+                # 优先推荐修改时间更新的版本，其余标为同 ID 备选版
+                blist.sort(key=lambda x: (-float(x.get("mtime") or 0), -int(x.get("size_bytes") or 0)))
+                blist[0]["duplicate_cid_role"] = "primary"
+                blist[0]["duplicate_cid_count"] = len(blist)
+                for alt in blist[1:]:
+                    alt["duplicate_cid_role"] = "alt"
+                    alt["duplicate_cid_count"] = len(blist)
+                    duplicate_dlc_cnt += 1
+        unique_dlc_cnt = max(0, dlc_cnt - duplicate_dlc_cnt)
+        recommended_item_ids = [
+            x["id"] for x in gitems if not (x["pkg_role"] == "dlc" and x.get("duplicate_cid_role") == "alt")
+        ]
+
         # 同一游戏 / 同一文件夹的多个 DLC 聚合成 1 个独立安装项（若 ≥2 个 DLC）
         dlc_bundles: list[dict[str, Any]] = []
         if dlc_cnt >= 2:
@@ -551,14 +576,26 @@ async def get_overview() -> dict[str, Any]:
                 sk = dit.get("pkg_subdir") or "__all__"
                 sub_map.setdefault(sk, []).append(dit)
             for sk, dlist in sub_map.items():
-                blabel = f"{sk}（{len(dlist)} 个 DLC）" if sk != "__all__" else f"全部 DLC 合集（{len(dlist)} 项）"
+                rec_dlist = [x for x in dlist if x.get("duplicate_cid_role") != "alt"]
+                dup_in_bundle = len(dlist) - len(rec_dlist)
+                base_name = sk if sk != "__all__" else "全部 DLC"
+                if dup_in_bundle > 0 and len(rec_dlist) == 1:
+                    blabel = f"{base_name}（同 Content ID · {len(dlist)} 个打包版本，装其一即可）"
+                elif dup_in_bundle > 0:
+                    blabel = f"{base_name}（{len(rec_dlist)} 个 DLC · 含 {dup_in_bundle} 个同 ID 备选）"
+                else:
+                    blabel = f"{base_name}（{len(dlist)} 个 DLC）" if sk != "__all__" else f"全部 DLC 合集（{len(dlist)} 项）"
                 dlc_bundles.append(
                     {
                         "bundle_id": f"{gkey}::dlc::{sk}",
                         "label": blabel,
                         "count": len(dlist),
+                        "unique_count": len(rec_dlist),
+                        "duplicate_count": dup_in_bundle,
+                        "has_duplicate_cid": dup_in_bundle > 0,
                         "size_bytes": sum(int(x.get("size_bytes") or 0) for x in dlist),
                         "item_ids": [x["id"] for x in dlist],
+                        "recommended_item_ids": [x["id"] for x in rec_dlist],
                         "items": dlist,
                     }
                 )
@@ -575,8 +612,11 @@ async def get_overview() -> dict[str, Any]:
                 "base_count": base_cnt,
                 "patch_count": patch_cnt,
                 "dlc_count": dlc_cnt,
+                "unique_dlc_count": unique_dlc_cnt,
+                "duplicate_dlc_count": duplicate_dlc_cnt,
                 "dlc_bundles": dlc_bundles,
                 "file_count": len(gitems),
+                "recommended_item_ids": recommended_item_ids,
                 "installed_on_ps5": any(x.get("installed_on_ps5") for x in gitems),
                 "in_pending_queue": any(x.get("in_pending_queue") for x in gitems),
                 "latest_mtime": max((float(x.get("mtime") or 0) for x in gitems), default=0.0),
