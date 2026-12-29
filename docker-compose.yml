@@ -1,0 +1,25 @@
+services:
+  ps5-vault:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      # 国内构建如遇 GitHub 下载慢，可取消注释并配置镜像前缀：
+      # args:
+      #   GITHUB_MIRROR: "https://ghfast.top/"
+    image: ps5-vault:latest
+    container_name: ps5-vault
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "${APP_PORT:-18550}:18550"
+    volumes:
+      # 左侧改为你 NAS 上存放 PS5 游戏的目录（建议同时开启 SMB 共享给 ShadowMountPlus）
+      - ./data/ps5:/data/ps5
+      # 持久化 SQLite 数据库、网盘登录态与封面缓存
+      - ./state:/app/state
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18550/healthz', timeout=5)"]
+      interval: 30s
+      timeout: 6s
+      retries: 3

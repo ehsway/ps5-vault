@@ -1,0 +1,23 @@
+# 敏感配置与密钥（严禁提交）
+.env
+.env.*
+!.env.example
+frpc.toml
+*.pem
+*.key
+
+# 运行时数据与本地缓存
+state/
+data/
+covers_cache/
+*.db
+*.db-wal
+*.db-shm
+
+# 二进制与临时文件
+bin/
+__pycache__/
+*.py[cod]
+.venv/
+.DS_Store
+Thumbs.db
