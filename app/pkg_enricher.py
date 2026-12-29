@@ -16,7 +16,7 @@ from .search_engine import norm_compact, score_game_match
 logger = logging.getLogger("ps5_vault.pkg_enricher")
 
 NOISE_PREFIX_RE = re.compile(
-    r"^(?:【[^】]{1,20}】|\[[^\]]{1,20}\]|\([^)]{1,20}\)|PS[45]|FPKG|PKG)[\s\-_—]+",
+    r"^(?:【[^】]{1,20}】|\[[^\]]{1,20}\]|\([^)]{1,20}\)|(?:PPSA|CUSA|NPWR|PCAS|PCJS|ELAS)\d{5}|PS[45]|FPKG|PKG)[\s\-_—]+",
     re.IGNORECASE,
 )
 NOISE_SUFFIX_RE = re.compile(
@@ -224,8 +224,8 @@ def resolve_pkg_metadata(
         "cover_slug": matched["slug"] if matched else "",
         "en_title": en_title,
     }
-    # 仅在有效识别到中文名或封面时缓存
-    if zh_title or result["cover_slug"]:
+    # 有效识别到中文名、封面，或已查询过 Title ID 兜底到清洗后的本地名时均缓存，避免每次启动重复查询未知自制编号
+    if zh_title or result["cover_slug"] or (tid and cleaned_stem):
         db.set_cache(cache_key, result)
     return result
 

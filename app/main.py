@@ -659,6 +659,92 @@ async def trigger_vault_scan() -> dict[str, Any]:
     return {"ok": True, "count": len(items)}
 
 
+@app.post("/api/vault/group/install")
+async def install_vault_group(req: VaultGroupInstallReq) -> dict[str, Any]:
+    items = [db.get_vault_item(iid) for iid in req.item_ids]
+    valid = [x for x in items if x is not None]
+    if not valid:
+        raise HTTPException(status_code=404, detail="冷库中未找到选中项目")
+
+    def _role_key(it: dict[str, Any]) -> tuple[int, int]:
+        name_l = f"{it.get('title_name', '')} {it.get('rel_path', '')}".lower()
+        sz = int(it.get("size_bytes") or 0)
+        if "[dlc" in name_l or (0 < sz < 50 * 1024 * 1024 and "dlc" in name_l):
+            return (2, -sz)
+        if "[补丁" in name_l or (sz < 50 * 1024 * 1024 * 1024 and any(k in name_l for k in ("patch", "update"))):
+            return (1, -sz)
+        return (0, -sz)
+
+    valid.sort(key=_role_key)
+    first = valid[0]
+    rest = valid[1:]
+    try:
+        res = await bridge.install_vault_item(first, destination_dir=req.destination_dir)
+        db.remove_pending_install(first["id"])
+        queued_on_ps5 = 0
+        fallback_pending = 0
+        for it in rest:
+            if it["item_type"] == "pkg":
+                try:
+                    await bridge.enqueue_pkg_item(it)
+                    db.remove_pending_install(it["id"])
+                    queued_on_ps5 += 1
+                    continue
+                except Exception:
+                    pass
+            db.add_pending_install(it["id"], req.destination_dir)
+            fallback_pending += 1
+        all_dlc = all(_role_key(x)[0] == 2 for x in valid)
+        if all_dlc and len(valid) > 1:
+            msg = f"已启动 DLC 合集安装（共 {len(valid)} 项，后续 {queued_on_ps5} 项已排入 PS5 队列）"
+        else:
+            msg = (
+                f"已按顺序启动安装（先装 {first['title_name']}"
+                + (f"，后续 {queued_on_ps5} 项已排入 PS5 队列" if queued_on_ps5 else "")
+                + (f"，{fallback_pending} 项已加入待装" if fallback_pending else "")
+                + "）"
+            )
+        return {
+            "ok": True,
+            "queued_offline": False,
+            "started": first["title_name"],
+            "queued_on_ps5": queued_on_ps5,
+            "fallback_pending": fallback_pending,
+            "message": msg,
+            **res,
+        }
+    except Exception as exc:
+        if req.queue_if_offline:
+            for it in valid:
+                db.add_pending_install(it["id"], req.destination_dir)
+                db.update_pending_status(it["id"], "queued", str(exc))
+            return {
+                "ok": True,
+                "queued_offline": True,
+                "message": f"PS5 当前离线，已将全套 {len(valid)} 项按顺序加入待装清单",
+            }
+        raise HTTPException(status_code=502, detail=f"推送到 PS5 失败: {exc}")
+
+
+@app.post("/api/vault/group/delete")
+async def delete_vault_group(req: VaultGroupDeleteReq) -> dict[str, Any]:
+    deleted = 0
+    for iid in req.item_ids:
+        item = db.get_vault_item(iid)
+        if not item:
+            continue
+        target = (settings.data_root / item["rel_path"]).resolve()
+        if settings.data_root not in target.parents:
+            continue
+        if target.is_dir():
+            shutil.rmtree(target)
+        elif target.is_file():
+            target.unlink()
+        db.delete_vault_item(iid)
+        deleted += 1
+    return {"ok": True, "deleted_count": deleted}
+
+
 @app.post("/api/vault/{item_id}/install")
 async def install_item(item_id: str, req: InstallRequest) -> dict[str, Any]:
     item = db.get_vault_item(item_id)
@@ -879,92 +965,6 @@ async def baidu_inspect(req: BaiduInspectReq) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"智能体检失败: {exc}")
-
-
-@app.post("/api/vault/group/install")
-async def install_vault_group(req: VaultGroupInstallReq) -> dict[str, Any]:
-    items = [db.get_vault_item(iid) for iid in req.item_ids]
-    valid = [x for x in items if x is not None]
-    if not valid:
-        raise HTTPException(status_code=404, detail="冷库中未找到选中项目")
-
-    def _role_key(it: dict[str, Any]) -> tuple[int, int]:
-        name_l = f"{it.get('title_name', '')} {it.get('rel_path', '')}".lower()
-        sz = int(it.get("size_bytes") or 0)
-        if "[dlc" in name_l or (0 < sz < 50 * 1024 * 1024 and "dlc" in name_l):
-            return (2, -sz)
-        if "[补丁" in name_l or (sz < 50 * 1024 * 1024 * 1024 and any(k in name_l for k in ("patch", "update"))):
-            return (1, -sz)
-        return (0, -sz)
-
-    valid.sort(key=_role_key)
-    first = valid[0]
-    rest = valid[1:]
-    try:
-        res = await bridge.install_vault_item(first, destination_dir=req.destination_dir)
-        db.remove_pending_install(first["id"])
-        queued_on_ps5 = 0
-        fallback_pending = 0
-        for it in rest:
-            if it["item_type"] == "pkg":
-                try:
-                    await bridge.enqueue_pkg_item(it)
-                    db.remove_pending_install(it["id"])
-                    queued_on_ps5 += 1
-                    continue
-                except Exception:
-                    pass
-            db.add_pending_install(it["id"], req.destination_dir)
-            fallback_pending += 1
-        all_dlc = all(_role_key(x)[0] == 2 for x in valid)
-        if all_dlc and len(valid) > 1:
-            msg = f"已启动 DLC 合集安装（共 {len(valid)} 项，后续 {queued_on_ps5} 项已排入 PS5 队列）"
-        else:
-            msg = (
-                f"已按顺序启动安装（先装 {first['title_name']}"
-                + (f"，后续 {queued_on_ps5} 项已排入 PS5 队列" if queued_on_ps5 else "")
-                + (f"，{fallback_pending} 项已加入待装" if fallback_pending else "")
-                + "）"
-            )
-        return {
-            "ok": True,
-            "queued_offline": False,
-            "started": first["title_name"],
-            "queued_on_ps5": queued_on_ps5,
-            "fallback_pending": fallback_pending,
-            "message": msg,
-            **res,
-        }
-    except Exception as exc:
-        if req.queue_if_offline:
-            for it in valid:
-                db.add_pending_install(it["id"], req.destination_dir)
-                db.update_pending_status(it["id"], "queued", str(exc))
-            return {
-                "ok": True,
-                "queued_offline": True,
-                "message": f"PS5 当前离线，已将全套 {len(valid)} 项按顺序加入待装清单",
-            }
-        raise HTTPException(status_code=502, detail=f"推送到 PS5 失败: {exc}")
-
-
-@app.post("/api/vault/group/delete")
-async def delete_vault_group(req: VaultGroupDeleteReq) -> dict[str, Any]:
-    deleted = 0
-    for iid in req.item_ids:
-        item = db.get_vault_item(iid)
-        if not item:
-            continue
-        target = (settings.data_root / item["rel_path"]).resolve()
-        if settings.data_root not in target.parents:
-            continue
-        if target.is_dir():
-            shutil.rmtree(target)
-        elif target.is_file():
-            target.unlink()
-        db.delete_vault_item(iid)
-        deleted += 1
-    return {"ok": True, "deleted_count": deleted}
 
 
 @app.post("/api/history/clear")
