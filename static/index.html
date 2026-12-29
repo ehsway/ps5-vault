@@ -1081,6 +1081,18 @@ function renderTopOverview() {
   const job = ps5.active_job || {};
   const ext = nas.current_extract_job;
   const cancelBtn = document.getElementById('actCancelBtn');
+  const actFill = document.getElementById('actFill');
+
+  const jobId = Number(job.job_id || 0);
+  const jobKey = jobId ? `${jobId}:${job.state || ''}` : '';
+  if (jobKey && lastSeenPs5JobKey !== null && jobKey !== lastSeenPs5JobKey) {
+    if (job.state === 'failed') {
+      showToast(`❌ PS5 安装失败：${formatPs5JobError(job)}`);
+    } else if (job.state === 'completed') {
+      showToast(`✅ PS5 安装完成：${job.title_name || job.title_id || '任务 #' + jobId}`);
+    }
+  }
+  if (jobKey) lastSeenPs5JobKey = jobKey;
 
   if (job.active) {
     activeActivityKind = 'ps5';
@@ -1088,7 +1100,9 @@ function renderTopOverview() {
     const pct = Number(job.progress_percent || 0);
     document.getElementById('actTitle').textContent = `🎮 正在安装到 PS5：${job.title_name || job.title_id || job.source}`;
     document.getElementById('actMeta').textContent = `${pct.toFixed(1)}% · ${fmtBytes(job.processed_bytes)} / ${fmtBytes(job.total_bytes)} · ${fmtBytes(job.speed_bytes_per_second)}/s`;
-    document.getElementById('actFill').style.width = Math.min(100, pct) + '%';
+    actFill.style.width = Math.min(100, pct) + '%';
+    actFill.style.background = '';
+    cancelBtn.textContent = '停止';
     cancelBtn.style.display = job.cancellable ? '' : 'none';
   } else if (ext) {
     activeActivityKind = 'extract';
@@ -1097,7 +1111,8 @@ function renderTopOverview() {
     const spd = ext.speed_bytes_per_second ? `${fmtBytes(ext.speed_bytes_per_second)}/s` : '校验中';
     document.getElementById('actTitle').textContent = `📦 正在自动解压入冷库：${ext.source_name}`;
     document.getElementById('actMeta').textContent = `${pct.toFixed(1)}% · ${ext.total_bytes ? `${fmtBytes(ext.extracted_bytes)} / ${fmtBytes(ext.total_bytes)} · ` : ''}${spd}`;
-    document.getElementById('actFill').style.width = Math.min(100, pct) + '%';
+    actFill.style.width = Math.min(100, pct) + '%';
+    actFill.style.background = '';
     cancelBtn.style.display = 'none';
   } else if (bdActive) {
     activeActivityKind = 'baidu';
@@ -1105,7 +1120,18 @@ function renderTopOverview() {
     const pct = Number(bdActive.progress_percent || 0);
     document.getElementById('actTitle').textContent = `☁️ 百度网盘 SVIP 下载：${bdActive.source_label}`;
     document.getElementById('actMeta').textContent = `${pct.toFixed(1)}% · ${bdActive.size_text || ''} · ${bdActive.message || bdActive.speed_text || ''}`;
-    document.getElementById('actFill').style.width = Math.min(100, pct) + '%';
+    actFill.style.width = Math.min(100, pct) + '%';
+    actFill.style.background = '';
+    cancelBtn.textContent = '停止';
+    cancelBtn.style.display = '';
+  } else if (job.state === 'failed' && jobId && dismissedFailedPs5JobId !== jobId) {
+    activeActivityKind = 'ps5_failed';
+    dock.classList.add('show');
+    document.getElementById('actTitle').textContent = `❌ PS5 安装失败：${job.title_name || job.title_id || job.source || '任务 #' + jobId}`;
+    document.getElementById('actMeta').textContent = formatPs5JobError(job);
+    actFill.style.width = '100%';
+    actFill.style.background = '#c93b2b';
+    cancelBtn.textContent = '知道了';
     cancelBtn.style.display = '';
   } else {
     activeActivityKind = '';
@@ -1113,7 +1139,34 @@ function renderTopOverview() {
   }
 }
 
+let lastSeenPs5JobKey = null;
+let dismissedFailedPs5JobId = 0;
+
+function formatPs5JobError(job) {
+  const reason = String(job?.result_error_reason || '').toLowerCase();
+  const raw = String(job?.result_error || '').trim();
+  const low = raw.toLowerCase();
+  if (reason === 'game_active' || low.includes('game is active') || low.includes('close the game')) {
+    return 'PS5 后台有游戏正在运行，请先按 PS 键关闭当前游戏后再重试';
+  }
+  if (low.includes('wait_addcont') || low.includes('timeout')) {
+    return `附加内容等待超时（请到 PS5 按 Options → 管理游戏内容确认是否已装好）${raw ? ' · ' + raw : ''}`;
+  }
+  if (low.includes('no space') || low.includes('enospc') || low.includes('insufficient')) {
+    return 'PS5 存储空间不足，请清理空间后重试';
+  }
+  if (low.includes('connection refused') || low.includes('smb') || low.includes('auth')) {
+    return `PS5 访问 NAS SMB 失败，请检查 ShadowMountPlus 的 SMB 连接配置${raw ? ' · ' + raw : ''}`;
+  }
+  return raw || reason || 'PS5 返回安装失败，请检查主机状态后重试';
+}
+
 async function cancelCurrentActivity() {
+  if (activeActivityKind === 'ps5_failed') {
+    dismissedFailedPs5JobId = Number(OVERVIEW?.ps5?.active_job?.job_id || 0);
+    renderTopOverview();
+    return;
+  }
   if (activeActivityKind === 'ps5') {
     await api('/api/ps5/job/cancel', { method: 'POST' });
     showToast('已请求取消 PS5 安装');
@@ -1557,14 +1610,20 @@ function toggleDlcBundle(bid) {
 }
 async function installVaultGroup(itemIds, title) {
   try {
+    dismissedFailedPs5JobId = 0;
     const r = await api('/api/vault/group/install', { method: 'POST', body: JSON.stringify({ item_ids: itemIds, queue_if_offline: true }) });
-    showToast(r.message || `已开始安装 ${title}`); await pollOverviewOnly();
+    showToast(r.message || `已开始安装 ${title}`);
+    await pollOverviewOnly();
+    setTimeout(() => pollOverviewOnly(), 900);
   } catch (e) { showToast(e.message); }
 }
 async function installSingleVaultItem(id) {
   try {
+    dismissedFailedPs5JobId = 0;
     const r = await api(`/api/vault/${encodeURIComponent(id)}/install`, { method: 'POST', body: JSON.stringify({ queue_if_offline: true }) });
-    showToast(r.queued_offline ? r.message : '已开始推送安装到 PS5'); await pollOverviewOnly();
+    showToast(r.queued_offline ? r.message : '已开始推送安装到 PS5');
+    await pollOverviewOnly();
+    setTimeout(() => pollOverviewOnly(), 900);
   } catch (e) { showToast(e.message); }
 }
 async function deleteVaultGroup(itemIds, title) {

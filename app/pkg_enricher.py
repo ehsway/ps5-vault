@@ -25,6 +25,13 @@ NOISE_SUFFIX_RE = re.compile(
 )
 CONTENT_ID_STEM_RE = re.compile(r"^[A-Z]{2}\d{4}-((?:PPSA|CUSA)\d{5})_\d{2}-", re.IGNORECASE)
 
+# 官方库尚未收录的少量热门新作兜底映射（避免 404 时无法识名）
+KNOWN_TITLE_ID_FALLBACKS: dict[str, tuple[str, str]] = {
+    "PPSA38500": ("侠盗猎车手6", "Grand Theft Auto VI"),
+    "PPSA01547": ("侠盗猎车手6", "Grand Theft Auto VI"),
+    "PPSA26344": ("羊蹄山之魂", "Ghost of Yotei"),
+}
+
 
 def safe_filename_part(name: str) -> str:
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f《》]+', "", name).strip(" ._-")
@@ -85,21 +92,16 @@ def _lookup_title_id_authoritative(title_id: str, settings: Settings) -> str:
 
 
 def _normalize_title_via_llm(raw_official_name: str, title_id: str, settings: Settings) -> dict[str, str]:
-    """将官方日/繁/英文原名标准化为简体中文名与英文名（若无原名则尝试按编号识别）。"""
+    """将官方日/繁/英文原名标准化为简体中文名与英文名。严禁在无官方原名时让模型凭编号盲猜（防幻觉错名）。"""
+    if not raw_official_name:
+        return {}
     if not settings.translate_api_key:
-        return {"zh_title": safe_filename_part(raw_official_name), "en_title": ""} if raw_official_name else {}
-    if raw_official_name:
-        prompt = (
-            f"PlayStation 游戏 `{title_id}` 的官方名称是「{raw_official_name}」。\n"
-            "请输出它的大陆玩家最常用标准简体中文名和官方英文名。\n"
-            "只输出纯 JSON：{\"known\": true, \"zh_title\": \"简体中文名\", \"en_title\": \"English Title\"}。"
-        )
-    else:
-        prompt = (
-            f"请查询 PlayStation 游戏编号 `{title_id}` 对应的准确游戏名称。\n"
-            "确定知道才输出 {\"known\": true, \"zh_title\": \"简体中文名\", \"en_title\": \"English Title\"}，"
-            "不确定则输出 {\"known\": false, \"zh_title\": \"\", \"en_title\": \"\"}。"
-        )
+        return {"zh_title": safe_filename_part(raw_official_name), "en_title": ""}
+    prompt = (
+        f"PlayStation 游戏 `{title_id}` 的官方名称是「{raw_official_name}」。\n"
+        "请输出它的大陆玩家最常用标准简体中文名和官方英文名。\n"
+        "只输出纯 JSON：{\"known\": true, \"zh_title\": \"简体中文名\", \"en_title\": \"English Title\"}。"
+    )
     try:
         with httpx.Client(trust_env=False, timeout=20.0) as c:
             r = c.post(
@@ -191,25 +193,34 @@ def resolve_pkg_metadata(
     if cleaned_stem:
         candidates.append(cleaned_stem)
 
-    # 先尝试直接匹配图鉴
-    matched = _match_catalog_game(tid, candidates, catalog_games)
+    matched: dict[str, Any] | None = None
     zh_title = ""
     en_title = ""
 
-    if matched:
-        zh_title = matched["title"]
-        en_title = matched.get("subtitle") or ""
-    elif tid:
-        # 优先查官方 Title ID 数据库 (prosperopatches/orbispatches)，再交模型转为标准简体中文名
-        official_raw = _lookup_title_id_authoritative(tid, settings)
-        llm_res = _normalize_title_via_llm(official_raw, tid, settings)
-        if llm_res:
-            zh_title = llm_res.get("zh_title", "")
-            en_title = llm_res.get("en_title", "")
-            matched = _match_catalog_game(tid, [zh_title, en_title, official_raw, *candidates], catalog_games)
-            has_zh = bool(re.search(r"[\u4e00-\u9fff]", zh_title))
-            if matched and (not zh_title or not has_zh):
-                zh_title = matched["title"]
+    # 0) 已知权威 Title ID 兜底表最高优先，防止旧错误文件名反客为主
+    if tid and tid in KNOWN_TITLE_ID_FALLBACKS:
+        zh_title, en_title = KNOWN_TITLE_ID_FALLBACKS[tid]
+        matched = _match_catalog_game(tid, [zh_title, en_title], catalog_games)
+        if matched:
+            zh_title = matched["title"]
+            en_title = matched.get("subtitle") or en_title
+    else:
+        # 1) 尝试直接匹配图鉴（优先 Title ID，其次文件名）
+        matched = _match_catalog_game(tid, candidates, catalog_games)
+        if matched:
+            zh_title = matched["title"]
+            en_title = matched.get("subtitle") or ""
+        elif tid:
+            # 2) 查官方 Title ID 数据库 (prosperopatches/orbispatches)，再交模型转为标准简体中文名
+            official_raw = _lookup_title_id_authoritative(tid, settings)
+            llm_res = _normalize_title_via_llm(official_raw, tid, settings)
+            if llm_res:
+                zh_title = llm_res.get("zh_title", "")
+                en_title = llm_res.get("en_title", "")
+                matched = _match_catalog_game(tid, [zh_title, en_title, official_raw, *candidates], catalog_games)
+                has_zh = bool(re.search(r"[\u4e00-\u9fff]", zh_title))
+                if matched and (not zh_title or not has_zh):
+                    zh_title = matched["title"]
 
     # 若匹配到图鉴且有 title_id，把该 title_id 反向补充进图鉴条目，实现图鉴页自动标「NAS 已有」
     if matched and tid:
